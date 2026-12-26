@@ -581,6 +581,7 @@ void Blockchain::pop_blocks(uint64_t nblocks)
   }
 
   CHECK_AND_ASSERT_THROW_MES(update_next_cumulative_weight_limit(), "Error updating next cumulative weight limit");
+  settle_signed_checkpoints();
 
   if (stop_batch)
     m_db->batch_stop();
@@ -706,6 +707,15 @@ crypto::hash Blockchain::get_tail_id(uint64_t& height) const
   LOG_PRINT_L3("Blockchain::" << __func__);
   CRITICAL_REGION_LOCAL(m_blockchain_lock);
   return m_db->top_block_hash(&height);
+}
+//------------------------------------------------------------------
+crypto::hash Blockchain::get_tail_id(uint64_t& height, difficulty_type& cumulative_difficulty) const
+{
+  LOG_PRINT_L3("Blockchain::" << __func__);
+  CRITICAL_REGION_LOCAL(m_blockchain_lock);
+  const crypto::hash id = m_db->top_block_hash(&height);
+  cumulative_difficulty = m_db->get_block_cumulative_difficulty(height);
+  return id;
 }
 //------------------------------------------------------------------
 crypto::hash Blockchain::get_tail_id() const
@@ -1875,7 +1885,8 @@ bool Blockchain::build_alt_chain(const crypto::hash &prev_id, std::list<block_ex
     if(!alt_chain.empty())
     {
       // make sure alt chain doesn't somehow start past the end of the main chain
-      CHECK_AND_ASSERT_MES(m_db->height() > alt_chain.front().height, false, "main blockchain wrong height");
+      // Ombre: it may start right at the end, after a switch to a signed checkpoint in the middle of this chain
+      CHECK_AND_ASSERT_MES(m_db->height() >= alt_chain.front().height, false, "main blockchain wrong height");
 
       // make sure that the blockchain contains the block that should connect
       // this alternate chain with it.
@@ -1932,6 +1943,15 @@ bool Blockchain::handle_alternative_block(const block& b, const crypto::hash& id
   {
     MERROR_VER("Block with id: " << id << std::endl << " can't be accepted for alternative chain, block height: " << block_height << std::endl << " blockchain height: " << get_current_blockchain_height());
     bvc.m_verifivation_failed = true;
+    return false;
+  }
+
+  // Ombre: nothing up to the last final signed checkpoint changes any more. The block may come from an honest node that has
+  // yet to get this checkpoint, so it is ignored, and not called invalid.
+  if (m_final_checkpoint && block_height <= m_final_checkpoint->height)
+  {
+    MINFO("Block with id: " << id << " ignored, height " << block_height << " is not above the final checkpoint at height " << m_final_checkpoint->height);
+    bvc.m_below_checkpoint = true;
     return false;
   }
 
@@ -2139,6 +2159,22 @@ bool Blockchain::handle_alternative_block(const block& b, const crypto::hash& id
     m_db->add_alt_block(id, data, cryptonote::block_to_blob(bei.bl));
     alt_chain.push_back(bei);
 
+    // Ombre: the signers have decided on this block, so its branch counts even if it has less work
+    if (m_pending_checkpoint && m_pending_checkpoint->hash == id)
+    {
+      const checkpoint_state state = switch_to_pending_checkpoint();
+      if (state == checkpoint_state::final)
+      {
+        bvc.m_added_to_main_chain = true;
+        return true;
+      }
+      if (state == checkpoint_state::pending)
+      {
+        bvc.m_verifivation_failed = true;
+        return false;
+      }
+    }
+
     // FIXME: is it even possible for a checkpoint to show up not on the main chain?
     if(is_a_checkpoint)
     {
@@ -2151,6 +2187,12 @@ bool Blockchain::handle_alternative_block(const block& b, const crypto::hash& id
       else bvc.m_verifivation_failed = true;
 
       return r;
+    }
+    else if(m_final_checkpoint && alt_chain.front().height <= m_final_checkpoint->height)
+    {
+      // Ombre: this chain left ours below the last final signed checkpoint, so it does not matter how much work it has
+      MINFO("Block with id: " << id << " added as alternative on height " << bei.height << ", its chain lacks the final checkpoint at height " << m_final_checkpoint->height);
+      return true;
     }
     else if(main_chain_cumulative_difficulty < bei.cumulative_difficulty) //check if difficulty bigger then in main chain
     {
@@ -4799,12 +4841,16 @@ bool Blockchain::add_new_block(const block& bl, block_verification_context& bvc,
     //chain switching or wrong block
     bvc.m_added_to_main_chain = false;
     rtxn_guard.stop();
-    return handle_alternative_block(bl, id, bvc, extra_block_txs);
+    const bool r = handle_alternative_block(bl, id, bvc, extra_block_txs);
+    settle_signed_checkpoints();
+    return r;
     //never relay alternative blocks
   }
 
   rtxn_guard.stop();
-  return handle_block_to_main_chain(bl, id, bvc, extra_block_txs);
+  const bool r = handle_block_to_main_chain(bl, id, bvc, extra_block_txs);
+  settle_signed_checkpoints();
+  return r;
 
   }
   catch (const std::exception &e)
@@ -4848,8 +4894,153 @@ void Blockchain::check_against_checkpoints(const checkpoints& points, bool enfor
       }
     }
   }
+  settle_signed_checkpoints();
   if (stop_batch)
     m_db->batch_stop();
+}
+//------------------------------------------------------------------
+// Ombre: signed checkpoints, see docs/SIGNED_CHECKPOINTS.md
+checkpoint_state Blockchain::follow_signed_checkpoint(const signed_checkpoint& checkpoint)
+{
+  LOG_PRINT_L3("Blockchain::" << __func__);
+  CRITICAL_REGION_LOCAL(m_tx_pool);
+  CRITICAL_REGION_LOCAL1(m_blockchain_lock);
+
+  const auto on_main_chain = [this](uint64_t height, const crypto::hash &id) {
+    return height < m_db->height() && m_db->get_block_hash_from_height(height) == id;
+  };
+  checkpoint_state state = checkpoint_state::pending;
+  if (on_main_chain(checkpoint.height, checkpoint.hash))
+  {
+    state = leads_to_checkpoint(checkpoint) ? checkpoint_state::final : checkpoint_state::refused;
+    if (state == checkpoint_state::final && (!m_final_checkpoint || checkpoint.height > m_final_checkpoint->height))
+      m_final_checkpoint = checkpoint;
+  }
+  else if (m_final_checkpoint && (checkpoint.height <= m_final_checkpoint->height ||
+      (checkpoint.prev_height <= m_final_checkpoint->height && !on_main_chain(checkpoint.prev_height, checkpoint.prev_hash))))
+  {
+    // the main chain keeps its blocks up to the last final checkpoint, so it can never lead to this one
+    state = checkpoint_state::refused;
+  }
+  if (state == checkpoint_state::refused)
+    refuse_signed_checkpoint(checkpoint);
+
+  if (state == checkpoint_state::pending && (!m_pending_checkpoint || checkpoint.height > m_pending_checkpoint->height))
+  {
+    m_pending_checkpoint = checkpoint;
+    MINFO("Signed checkpoint at height " << checkpoint.height << " is pending, block " << checkpoint.hash << " is not on the main chain");
+    if (m_db->get_alt_block(checkpoint.hash, NULL, NULL))
+      state = switch_to_pending_checkpoint();
+  }
+  settle_signed_checkpoints();
+  return state;
+}
+//------------------------------------------------------------------
+bool Blockchain::leads_to_checkpoint(const signed_checkpoint& checkpoint, const std::list<block_extended_info>& branch) const
+{
+  CRITICAL_REGION_LOCAL(m_blockchain_lock);
+  const auto holds = [this, &branch](uint64_t height, const crypto::hash &id) {
+    if (branch.empty() || height < branch.front().height)
+      return height < m_db->height() && m_db->get_block_hash_from_height(height) == id;
+    const auto it = std::find_if(branch.begin(), branch.end(), [height](const block_extended_info &bei) { return bei.height == height; });
+    return it != branch.end() && get_block_hash(it->bl) == id;
+  };
+  return holds(checkpoint.height, checkpoint.hash) && holds(checkpoint.prev_height, checkpoint.prev_hash) &&
+    (!m_final_checkpoint || holds(m_final_checkpoint->height, m_final_checkpoint->hash));
+}
+//------------------------------------------------------------------
+checkpoint_state Blockchain::switch_to_pending_checkpoint()
+{
+  LOG_PRINT_L3("Blockchain::" << __func__);
+  CRITICAL_REGION_LOCAL(m_blockchain_lock);
+  const signed_checkpoint checkpoint = *m_pending_checkpoint;
+
+  std::list<block_extended_info> branch;
+  std::vector<uint64_t> timestamps;
+  block_verification_context bvc = {};
+  if (!build_alt_chain(checkpoint.hash, branch, timestamps, bvc) || branch.empty())
+    return checkpoint_state::pending;
+  if (!leads_to_checkpoint(checkpoint, branch))
+  {
+    refuse_signed_checkpoint(checkpoint);
+    return checkpoint_state::refused;
+  }
+
+  MGINFO_GREEN("###### REORGANIZE on height: " << branch.front().height << " of " << m_db->height() - 1 << ", signed checkpoint is found in alternative chain on height " << checkpoint.height);
+  if (!switch_to_alternative_blockchain(branch, true))
+    return checkpoint_state::pending;
+
+  // The chain may go on from there, with blocks that are still alternative ones. Take the heaviest one of these chains. If it
+  // holds an invalid block, the switch fails and removes this block, and the next best chain gets its turn.
+  for (bool switched = false; !switched; )
+  {
+    difficulty_type work = m_db->get_block_cumulative_difficulty(checkpoint.height);
+    crypto::hash top = null_hash;
+    for (const auto &chain : get_alternative_chains())
+    {
+      // chain.second holds the blocks that are not on the main chain, the last one first
+      if (chain.first.cumulative_difficulty > work && chain.first.height >= checkpoint.height + chain.second.size())
+      {
+        work = chain.first.cumulative_difficulty;
+        top = chain.second.front();
+      }
+    }
+    branch.clear();
+    if (top == null_hash || !build_alt_chain(top, branch, timestamps, bvc) || branch.empty())
+      break;
+    switched = switch_to_alternative_blockchain(branch, false);
+  }
+  return checkpoint_state::final;
+}
+//------------------------------------------------------------------
+void Blockchain::settle_signed_checkpoints()
+{
+  CRITICAL_REGION_LOCAL(m_blockchain_lock);
+  const uint64_t height = m_db->height();
+  if (m_final_checkpoint && (m_final_checkpoint->height >= height || m_db->get_block_hash_from_height(m_final_checkpoint->height) != m_final_checkpoint->hash))
+  {
+    // somebody has popped blocks, or a compiled-in checkpoint says otherwise
+    MGINFO_YELLOW("Block " << m_final_checkpoint->hash << " of the last signed checkpoint, height " << m_final_checkpoint->height << ", has left the main chain");
+    if (!m_pending_checkpoint)
+      m_pending_checkpoint = m_final_checkpoint;
+    m_final_checkpoint = boost::none;
+  }
+  if (m_pending_checkpoint && m_pending_checkpoint->height < height && m_db->get_block_hash_from_height(m_pending_checkpoint->height) == m_pending_checkpoint->hash)
+  {
+    const signed_checkpoint checkpoint = *m_pending_checkpoint;
+    if (leads_to_checkpoint(checkpoint))
+      m_final_checkpoint = checkpoint;
+    else
+      refuse_signed_checkpoint(checkpoint);
+    m_pending_checkpoint = boost::none;
+  }
+  if (m_final_checkpoint && m_pending_checkpoint && m_pending_checkpoint->height <= m_final_checkpoint->height)
+    m_pending_checkpoint = boost::none;
+
+  const uint64_t final_height = m_final_checkpoint ? m_final_checkpoint->height : 0;
+  if (final_height > m_final_checkpoint_height)
+    MINFO("Signed checkpoint at height " << final_height << " is final, block " << m_final_checkpoint->hash);
+  m_final_checkpoint_height = final_height;
+  m_signed_checkpoints.settle(m_final_checkpoint, m_pending_checkpoint);
+}
+//------------------------------------------------------------------
+void Blockchain::refuse_signed_checkpoint(const signed_checkpoint& checkpoint)
+{
+  CRITICAL_REGION_LOCAL(m_blockchain_lock);
+  MCLOG_RED(el::Level::Error, "global", "CHECKPOINT ALARM: refused a signed checkpoint, block " << checkpoint.hash << " at height " << checkpoint.height
+      << ". Its chain lacks block " << checkpoint.prev_hash << " at height " << checkpoint.prev_height << ", which it names as the one before"
+      << (m_final_checkpoint ? ", or our last final one, block " + epee::string_tools::pod_to_hex(m_final_checkpoint->hash) + " at height " + std::to_string(m_final_checkpoint->height) : std::string())
+      << ". Somebody else may have keys of the signers.");
+  if (m_pending_checkpoint && *m_pending_checkpoint == checkpoint)
+    m_pending_checkpoint = boost::none;
+  m_signed_checkpoints.refuse(checkpoint);
+}
+//------------------------------------------------------------------
+void Blockchain::get_followed_checkpoints(boost::optional<signed_checkpoint>& last_final, boost::optional<signed_checkpoint>& pending) const
+{
+  CRITICAL_REGION_LOCAL(m_blockchain_lock);
+  last_final = m_final_checkpoint;
+  pending = m_pending_checkpoint;
 }
 //------------------------------------------------------------------
 // returns false if any of the checkpoints loading returns false.

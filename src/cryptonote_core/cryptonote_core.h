@@ -197,7 +197,47 @@ namespace cryptonote
       * @note see Blockchain::cleanup_handle_incoming_blocks
       */
      bool cleanup_handle_incoming_blocks(bool force_sync = false);
-     	     	
+
+     /**
+      * @brief takes in a record of a signed checkpoint
+      *
+      * If the record brings something new, it goes to the other peers, together with all signatures that this node knows
+      * for the same checkpoint. If that makes a complete checkpoint, the blockchain follows it.
+      *
+      * @param record the record, see checkpoint_record
+      * @param source the connection that it came from, nil if this node's own signer sent it
+      * @param reason return-by-reference why the record was not taken in
+      *
+      * @return what the rules say about the record, and so about the peer
+      */
+     signed_checkpoints::verdict handle_checkpoint(const blobdata& record, const boost::uuids::uuid& source, std::string& reason);
+
+     /**
+      * @copydoc Blockchain::follow_signed_checkpoint
+      *
+      * Unlike there, the caller needs no active write transaction.
+      */
+     checkpoint_state follow_signed_checkpoint(const signed_checkpoint& checkpoint);
+
+     /**
+      * @brief gets the last complete signed checkpoint, which the other nodes should have, too
+      *
+      * @param record gets the record, if not NULL
+      *
+      * @return its height, 0 if there is none
+      */
+     uint64_t get_last_checkpoint(blobdata* record = NULL) const;
+
+     /**
+      * @copydoc Blockchain::get_final_checkpoint_height
+      */
+     uint64_t get_final_checkpoint_height() const;
+
+     /**
+      * @brief whether this node belongs to a checkpoint signer, and so trusts whoever can reach its unrestricted RPC port
+      */
+     bool is_checkpoint_signer() const { return m_checkpoint_signer; }
+
      /**
       * @brief check the size of a block against the current maximum
       *
@@ -359,6 +399,15 @@ namespace cryptonote
       * @param top_id return-by-reference hash of the block
       */
      void get_blockchain_top(uint64_t& height, crypto::hash& top_id) const;
+
+     /**
+      * @brief get the hash, height and cumulative difficulty of the most recent block, in one go
+      *
+      * @param height return-by-reference height of the block
+      * @param top_id return-by-reference hash of the block
+      * @param cumulative_difficulty return-by-reference cumulative difficulty of the block
+      */
+     void get_blockchain_top(uint64_t& height, crypto::hash& top_id, difficulty_type& cumulative_difficulty) const;
 
      /**
       * @copydoc Blockchain::get_blocks(uint64_t, size_t, std::vector<std::pair<cryptonote::blobdata,block>>&, std::vector<transaction>&) const
@@ -1106,6 +1155,7 @@ namespace cryptonote
 
      std::atomic_flag m_checkpoints_updating; //!< set if checkpoints are currently updating to avoid multiple threads attempting to update at once
      bool m_disable_dns_checkpoints;
+     bool m_checkpoint_signer; //!< whether submit_checkpoint is allowed
 
      size_t block_sync_size;
 

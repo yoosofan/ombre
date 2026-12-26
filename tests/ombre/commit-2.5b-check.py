@@ -235,6 +235,11 @@ try:
     # 1. Programs and the tool
     head = subprocess.run(["git", "rev-parse", "--short=9", "HEAD"],
                           capture_output=True, text=True, check=True).stdout.strip()
+    # a commit with a tag like v2.0.0-p2 goes by that name, see cmake/GitVersion.cmake
+    tag_names = subprocess.run(["git", "tag", "-l", "--sort=version:refname", "--points-at", "HEAD"],
+                               capture_output=True, text=True, check=True).stdout
+    tag_names = re.findall(r"^v[0-9.]+(?:-((?:p|rc)\d\d?))?$", tag_names, re.M)
+    head = "release" if "" in tag_names else tag_names[-1] if tag_names else head
     for prog in ("ombred", "ombre-wallet-rpc"):
         out = subprocess.run([f"{BIN}/{prog}", "--version"], capture_output=True, text=True, env=ENV).stdout.strip()
         check(f"{prog} --version is v{VERSION}-{head}", f"(v{VERSION}-{head})" in out, out)

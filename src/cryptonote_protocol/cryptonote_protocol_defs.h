@@ -255,6 +255,7 @@ namespace cryptonote
     crypto::hash  top_id;
     uint8_t top_version;
     uint32_t pruning_seed;
+    uint64_t checkpoint_height; // Ombre: of the last complete signed checkpoint, 0 if there is none
 
     BEGIN_KV_SERIALIZE_MAP()
       KV_SERIALIZE(current_height)
@@ -266,6 +267,7 @@ namespace cryptonote
       KV_SERIALIZE_VAL_POD_AS_BLOB(top_id)
       KV_SERIALIZE_OPT(top_version, (uint8_t)0)
       KV_SERIALIZE_OPT(pruning_seed, (uint32_t)0)
+      KV_SERIALIZE_OPT(checkpoint_height, (uint64_t)0)
     END_KV_SERIALIZE_MAP()
   };
 
@@ -371,6 +373,24 @@ namespace cryptonote
 
       BEGIN_KV_SERIALIZE_MAP()
         KV_SERIALIZE_CONTAINER_POD_AS_BLOB(hashes)
+      END_KV_SERIALIZE_MAP()
+    };
+    typedef epee::misc_utils::struct_init<request_t> request;
+  };
+
+  /************************************************************************/
+  /* Ombre: a signed checkpoint with one signature or more                */
+  /************************************************************************/
+  struct NOTIFY_CHECKPOINT
+  {
+    const static int ID = BC_COMMANDS_POOL_BASE + 11;
+
+    struct request_t
+    {
+      blobdata record; // see checkpoint_record
+
+      BEGIN_KV_SERIALIZE_MAP()
+        KV_SERIALIZE(record)
       END_KV_SERIALIZE_MAP()
     };
     typedef epee::misc_utils::struct_init<request_t> request;

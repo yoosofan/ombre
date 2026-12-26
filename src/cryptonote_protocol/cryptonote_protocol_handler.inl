@@ -39,6 +39,7 @@
 #include <list>
 #include <ctime>
 
+#include "checkpoints/signed_checkpoints.h"
 #include "cryptonote_basic/cryptonote_format_utils.h"
 #include "profile_tools.h"
 #include "net/network_throttle-detail.hpp"
@@ -74,6 +75,7 @@
 #define IDLE_PEER_KICK_TIME (240 * 1000000) // microseconds
 #define NON_RESPONSIVE_PEER_KICK_TIME (20 * 1000000) // microseconds
 #define PASSIVE_PEER_KICK_TIME (60 * 1000000) // microseconds
+#define CONFLICTING_PEER_KICK_TIME (600 * 1000000) // microseconds
 #define DROP_ON_SYNC_WEDGE_THRESHOLD (30 * 1000000000ull) // nanoseconds
 #define LAST_ACTIVITY_STALL_THRESHOLD (2.0f) // seconds
 #define DROP_PEERS_ON_SCORE -2
@@ -228,6 +230,17 @@ namespace cryptonote
     LOG_PRINT_CCONTEXT_L2("callback fired");
     CHECK_AND_ASSERT_MES_CC( context.m_callback_request_count > 0, false, "false callback fired, but context.m_callback_request_count=" << context.m_callback_request_count);
     --context.m_callback_request_count;
+
+    if (context.m_checkpoint_due)
+    {
+      context.m_checkpoint_due = false;
+      NOTIFY_CHECKPOINT::request r = {};
+      if (m_core.get_last_checkpoint(&r.record) != 0)
+      {
+        MLOG_P2P_MESSAGE("-->>NOTIFY_CHECKPOINT: record.size()=" << r.record.size());
+        post_notify<NOTIFY_CHECKPOINT>(r, context);
+      }
+    }
 
     uint32_t notified = true;
     if (context.m_idle_peer_notification.compare_exchange_strong(notified, not notified))
@@ -435,6 +448,16 @@ namespace cryptonote
     if(context.m_state == cryptonote_connection_context::state_before_handshake && !is_inital)
       return true;
 
+    // Ombre: whoever has a newer signed checkpoint sends it, once, and only after the response to the handshake
+    const uint64_t checkpoint_height = m_core.get_last_checkpoint();
+    if (checkpoint_height > std::max(hshd.checkpoint_height, context.m_checkpoint_sent) && context.m_remote_address.get_zone() == epee::net_utils::zone::public_)
+    {
+      context.m_checkpoint_sent = checkpoint_height;
+      context.m_checkpoint_due = true;
+      ++context.m_callback_request_count;
+      m_p2p->request_callback(context);
+    }
+
     if(context.m_state == cryptonote_connection_context::state_synchronizing)
       return true;
 
@@ -544,13 +567,14 @@ namespace cryptonote
   template<class t_core>
   bool t_cryptonote_protocol_handler<t_core>::get_payload_sync_data(CORE_SYNC_DATA& hshd)
   {
-    m_core.get_blockchain_top(hshd.current_height, hshd.top_id);
+    difficulty_type wide_cumulative_difficulty;
+    m_core.get_blockchain_top(hshd.current_height, hshd.top_id, wide_cumulative_difficulty);
     hshd.top_version = m_core.get_ideal_hard_fork_version(hshd.current_height);
-    difficulty_type wide_cumulative_difficulty = m_core.get_block_cumulative_difficulty(hshd.current_height);
     hshd.cumulative_difficulty = (wide_cumulative_difficulty & 0xffffffffffffffff).convert_to<uint64_t>();
     hshd.cumulative_difficulty_top64 = ((wide_cumulative_difficulty >> 64) & 0xffffffffffffffff).convert_to<uint64_t>();
     hshd.current_height +=1;
     hshd.pruning_seed = m_core.get_blockchain_pruning_seed();
+    hshd.checkpoint_height = m_core.get_last_checkpoint();
     return true;
   }
   //------------------------------------------------------------------------------------------------------------------------
@@ -1563,6 +1587,18 @@ namespace cryptonote
                 LOG_ERROR_CCONTEXT("span connection id not found");
 
               return 1;
+            }
+            if(bvc.m_below_checkpoint)
+            {
+              // Ombre: a signed checkpoint has become final while these blocks were on their way, so whoever sent them has done
+              // nothing wrong. If that is another peer, his next blocks or his next chain entry end here, too.
+              if (span_connection_id == context.m_connection_id)
+              {
+                ignore_chain(context);
+                return 1;
+              }
+              m_block_queue.flush_spans(span_connection_id, true);
+              goto skip;
             }
             if(bvc.m_marked_as_orphaned)
             {
@@ -2632,6 +2668,10 @@ skip:
     }
     context.m_last_response_height -= arg.m_block_ids.size() - n_use_blocks;
 
+    if (lacks_final_checkpoint(arg))
+      return ignore_chain(context) ? 1 : LEVIN_ERROR_CONNECTION;
+    context.m_conflict_time = boost::date_time::not_a_date_time;
+
     if (!request_missing_objects(context, false))
     {
       LOG_ERROR_CCONTEXT("Failed to request missing objects, dropping connection");
@@ -2682,6 +2722,93 @@ skip:
        DB twice on received transactions - it is difficult to workaround this
        due to the internal design. */
     return m_p2p->send_txs(std::move(arg.txs), zone, source, tx_relay) != epee::net_utils::zone::invalid;
+  }
+  //------------------------------------------------------------------------------------------------------------------------
+  template<class t_core>
+  bool t_cryptonote_protocol_handler<t_core>::relay_checkpoint(NOTIFY_CHECKPOINT::request& arg, const boost::uuids::uuid& source)
+  {
+    std::vector<std::pair<epee::net_utils::zone, boost::uuids::uuid>> connections;
+    m_p2p->for_each_connection([&source, &connections](connection_context& context, nodetool::peerid_type peer_id, uint32_t support_flags)
+    {
+      // peer_id also filters out connections before handshake
+      if (peer_id && source != context.m_connection_id && context.m_remote_address.get_zone() == epee::net_utils::zone::public_)
+        connections.push_back({context.m_remote_address.get_zone(), context.m_connection_id});
+      return true;
+    });
+
+    if (!connections.empty())
+    {
+      epee::levin::message_writer out{1024};
+      epee::serialization::store_t_to_binary(arg, out.buffer);
+      m_p2p->relay_notify_to_list(NOTIFY_CHECKPOINT::ID, std::move(out), std::move(connections));
+    }
+    return true;
+  }
+  //------------------------------------------------------------------------------------------------------------------------
+  template<class t_core>
+  int t_cryptonote_protocol_handler<t_core>::handle_notify_checkpoint(int command, NOTIFY_CHECKPOINT::request& arg, cryptonote_connection_context& context)
+  {
+    MLOG_P2P_MESSAGE("Received NOTIFY_CHECKPOINT (" << arg.record.size() << " bytes)");
+
+    // like blocks, checkpoints do not travel over hidden networks (tor, i2p, etc.)
+    if (!context.handshake_complete() || context.m_remote_address.get_zone() != epee::net_utils::zone::public_)
+      return 1;
+
+    const signed_checkpoints::clock::time_point now = signed_checkpoints::clock::now();
+    if (!signed_checkpoints::allow(context.m_checkpoint_times, now, signed_checkpoints::MOST_PER_PEER))
+    {
+      LOG_PRINT_CCONTEXT_L1("Too many checkpoints within a minute, dropping connection");
+      drop_connection(context, true, false);
+      return LEVIN_ERROR_CONNECTION;
+    }
+    context.m_checkpoint_times.push_back(now);
+
+    std::string reason;
+    switch (m_core.handle_checkpoint(arg.record, context.m_connection_id, reason))
+    {
+      case signed_checkpoints::verdict::wrong_format:
+        LOG_PRINT_CCONTEXT_L1("Checkpoint in a wrong format, dropping connection");
+        drop_connection(context, true, false);
+        return LEVIN_ERROR_CONNECTION;
+      case signed_checkpoints::verdict::wrong_signature:
+        LOG_PRINT_CCONTEXT_L1("Checkpoint refused: " << reason << ", blocking the peer");
+        drop_connection_with_score(context, P2P_IP_FAILS_BEFORE_BLOCK + 1, false);
+        return LEVIN_ERROR_CONNECTION;
+      default:
+        return 1;
+    }
+  }
+  //------------------------------------------------------------------------------------------------------------------------
+  template<class t_core>
+  bool t_cryptonote_protocol_handler<t_core>::lacks_final_checkpoint(const NOTIFY_RESPONSE_CHAIN_ENTRY::request& arg) const
+  {
+    const uint64_t final_height = m_core.get_final_checkpoint_height();
+    if (final_height == 0 || final_height < arg.start_height)
+      return false; // the peer's list begins with a block that we have
+    // a list that ends below the checkpoint is fine as long as its blocks are ours
+    const uint64_t last = std::min<uint64_t>(final_height - arg.start_height, arg.m_block_ids.size() - 1);
+    return m_core.get_block_id_by_height(arg.start_height + last) != arg.m_block_ids[last];
+  }
+  //------------------------------------------------------------------------------------------------------------------------
+  // Ombre: a chain without our last final checkpoint is not worth a download, and its height is not our target. Its owner may
+  // be an honest node that has yet to get this checkpoint, or to follow it, so it may stay for ten minutes.
+  template<class t_core>
+  bool t_cryptonote_protocol_handler<t_core>::ignore_chain(cryptonote_connection_context& context)
+  {
+    MINFO(context << "chain lacks the final checkpoint at height " << m_core.get_final_checkpoint_height() << ", ignoring it");
+    const boost::posix_time::ptime now = boost::posix_time::microsec_clock::universal_time();
+    if (context.m_conflict_time == boost::date_time::not_a_date_time)
+      context.m_conflict_time = now;
+    m_block_queue.flush_spans(context.m_connection_id, true);
+    context.set_state_normal();
+    context.m_num_requested = 0;
+    context.m_remote_blockchain_height = 0;
+    lower_target_height(context);
+    if ((now - context.m_conflict_time).total_microseconds() <= CONFLICTING_PEER_KICK_TIME)
+      return true;
+    LOG_PRINT_CCONTEXT_L1("Its chain still lacks the final checkpoint, dropping connection");
+    drop_connection(context, true, false);
+    return false;
   }
   //------------------------------------------------------------------------------------------------------------------------
   template<class t_core>
@@ -2852,26 +2979,32 @@ skip:
   }
   //------------------------------------------------------------------------------------------------------------------------
   template<class t_core>
-  void t_cryptonote_protocol_handler<t_core>::on_connection_close(cryptonote_connection_context &context)
+  bool t_cryptonote_protocol_handler<t_core>::lower_target_height(const cryptonote_connection_context &without)
   {
     uint64_t target = 0;
     m_p2p->for_each_connection([&](const connection_context& cntxt, nodetool::peerid_type peer_id, uint32_t support_flags) {
-      if (cntxt.m_state >= cryptonote_connection_context::state_synchronizing && cntxt.m_connection_id != context.m_connection_id)
+      if (cntxt.m_state >= cryptonote_connection_context::state_synchronizing && cntxt.m_connection_id != without.m_connection_id)
         target = std::max(target, cntxt.m_remote_blockchain_height);
       return true;
     });
     const uint64_t previous_target = m_core.get_target_blockchain_height();
-    if (target < previous_target)
+    if (target >= previous_target)
+      return false;
+    MINFO("Target height decreasing from " << previous_target << " to " << target);
+    m_core.set_target_blockchain_height(target);
+    if (target < m_core.get_current_blockchain_height() + 5)
+      m_core.safesyncmode(true);
+    return true;
+  }
+  //------------------------------------------------------------------------------------------------------------------------
+  template<class t_core>
+  void t_cryptonote_protocol_handler<t_core>::on_connection_close(cryptonote_connection_context &context)
+  {
+    if (lower_target_height(context) && m_core.get_target_blockchain_height() == 0 &&
+        context.m_state > cryptonote_connection_context::state_before_handshake && !m_stopping)
     {
-      MINFO("Target height decreasing from " << previous_target << " to " << target);
-      m_core.set_target_blockchain_height(target);
-      if (target < m_core.get_current_blockchain_height() + 5)
-        m_core.safesyncmode(true);
-      if (target == 0 && context.m_state > cryptonote_connection_context::state_before_handshake && !m_stopping)
-      {
-        MCWARNING("global", "ombred is now disconnected from the network");
-        m_ask_for_txpool_complement = true;
-      }
+      MCWARNING("global", "ombred is now disconnected from the network");
+      m_ask_for_txpool_complement = true;
     }
 
     m_block_queue.flush_spans(context.m_connection_id, false);

@@ -39,6 +39,25 @@ class Daemon(object):
         self.port = port
         self.rpc = JSONRPC('{protocol}://{host}:{port}'.format(protocol=protocol, host=host, port=port if port else base+idx))
 
+    def get_checkpoint(self):
+        get_checkpoint = {
+            'method': 'get_checkpoint',
+            'jsonrpc': '2.0',
+            'id': '0'
+        }
+        return self.rpc.send_json_rpc_request(get_checkpoint)
+
+    def submit_checkpoint(self, record):
+        submit_checkpoint = {
+            'method': 'submit_checkpoint',
+            'params': {
+                'record': record,
+            },
+            'jsonrpc': '2.0',
+            'id': '0'
+        }
+        return self.rpc.send_json_rpc_request(submit_checkpoint)
+
     def getblocktemplate(self, address, prev_block = "", client = ""):
         getblocktemplate = {
             'method': 'getblocktemplate',

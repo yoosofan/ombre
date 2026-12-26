@@ -62,6 +62,7 @@
 #include "cryptonote_basic/verification_context.h"
 #include "crypto/hash.h"
 #include "checkpoints/checkpoints.h"
+#include "checkpoints/signed_checkpoints.h"
 #include "cryptonote_basic/hardfork.h"
 #include "blockchain_db/blockchain_db.h"
 
@@ -329,6 +330,19 @@ namespace cryptonote
      * @return the hash
      */
     crypto::hash get_tail_id(uint64_t& height) const;
+
+    /**
+     * @brief get the height, hash and cumulative difficulty of the block at the top of the blockchain
+     *
+     * Ombre: a switch to a signed checkpoint can make the chain shorter. Whoever asks for the height first, and then for the
+     * difficulty at that height, may find that this block is gone.
+     *
+     * @param height return-by-reference variable to store the height in
+     * @param cumulative_difficulty return-by-reference variable to store the cumulative difficulty in
+     *
+     * @return the hash
+     */
+    crypto::hash get_tail_id(uint64_t& height, difficulty_type& cumulative_difficulty) const;
 
     /**
      * @brief returns the difficulty target the next block to be added must meet
@@ -1155,6 +1169,42 @@ namespace cryptonote
      */
     uint64_t get_adjusted_time(uint64_t height) const;
 
+    /**
+     * @brief get the signer lists, and the signatures that this node knows
+     */
+    signed_checkpoints& get_signed_checkpoints() { return m_signed_checkpoints; }
+    const signed_checkpoints& get_signed_checkpoints() const { return m_signed_checkpoints; }
+
+    /**
+     * @brief follow a checkpoint that enough signers have signed, or that this node's own signer vouches for
+     *
+     * If the main chain holds its block, the checkpoint is final: no block up to it is undone any more. If the block is
+     * among the alternative ones, the main chain switches to it, even if that branch has less work. If the block is
+     * unknown, the checkpoint is pending, and the main chain switches when the block comes.
+     *
+     * It needs an active write transaction, as add_new_block does.
+     *
+     * @param checkpoint the checkpoint
+     *
+     * @return what has become of it
+     */
+    checkpoint_state follow_signed_checkpoint(const signed_checkpoint& checkpoint);
+
+    /**
+     * @brief get the last final signed checkpoint, and a newer one whose block is not on the main chain yet
+     *
+     * @param last_final return-by-reference the final one, if there is one
+     * @param pending return-by-reference the pending one, if there is one
+     */
+    void get_followed_checkpoints(boost::optional<signed_checkpoint>& last_final, boost::optional<signed_checkpoint>& pending) const;
+
+    /**
+     * @brief get the height of the last final signed checkpoint, without taking m_blockchain_lock
+     *
+     * @return the height, 0 if there is no such checkpoint
+     */
+    uint64_t get_final_checkpoint_height() const { return m_final_checkpoint_height; }
+
 #ifndef IN_UNIT_TESTS
   private:
 #endif
@@ -1219,6 +1269,12 @@ namespace cryptonote
 
     checkpoints m_checkpoints;
     bool m_enforce_dns_checkpoints;
+
+    // Ombre: signed checkpoints. The main chain holds the block of the final one, and not that of the pending one.
+    signed_checkpoints m_signed_checkpoints;
+    boost::optional<signed_checkpoint> m_final_checkpoint;
+    boost::optional<signed_checkpoint> m_pending_checkpoint;
+    std::atomic<uint64_t> m_final_checkpoint_height{0};
 
     HardFork *m_hardfork;
 
@@ -1466,6 +1522,32 @@ namespace cryptonote
      * @return false if something goes wrong with reverting (very bad), otherwise true
      */
     bool rollback_blockchain_switching(std::list<block>& original_chain, uint64_t rollback_height);
+
+    /**
+     * @brief whether a chain holds the block of a signed checkpoint, the one that the signers decided on before, and the
+     * last final one
+     *
+     * @param checkpoint the checkpoint
+     * @param branch alternative blocks that begin on the main chain; without them, the main chain itself is meant
+     */
+    bool leads_to_checkpoint(const signed_checkpoint& checkpoint, const std::list<block_extended_info>& branch = {}) const;
+
+    /**
+     * @brief switches to the pending checkpoint, whose block is an alternative one, and to the best chain on top of it
+     *
+     * @return final if the main chain holds the block now, refused if its branch is a wrong one, pending if it is not valid
+     */
+    checkpoint_state switch_to_pending_checkpoint();
+
+    /**
+     * @brief after a change of the main chain: is the pending checkpoint final now, and does the final one still stand?
+     */
+    void settle_signed_checkpoints();
+
+    /**
+     * @brief forgets a signed checkpoint and raises the alarm
+     */
+    void refuse_signed_checkpoint(const signed_checkpoint& checkpoint);
 
     /**
      * @brief gets recent block weights for median calculation

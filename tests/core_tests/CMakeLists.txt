@@ -38,6 +38,7 @@ set(core_tests_sources
   integer_overflow.cpp
   multisig.cpp
   ring_signature_1.cpp
+  signed_checkpoints.cpp
   transaction_tests.cpp
   tx_validation.cpp
   tx_pool.cpp
@@ -60,6 +61,7 @@ set(core_tests_headers
   integer_overflow.h
   multisig.h
   ring_signature_1.h
+  signed_checkpoints.h
   tx_pool.h
   transaction_tests.h
   tx_validation.h

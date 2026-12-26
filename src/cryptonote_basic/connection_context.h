@@ -33,6 +33,8 @@
 #include <unordered_set>
 #include <atomic>
 #include <algorithm>
+#include <chrono>
+#include <vector>
 #include <boost/date_time/posix_time/posix_time.hpp>
 #include <boost/optional/optional_fwd.hpp>
 #include "net/net_utils_base.h"
@@ -45,7 +47,8 @@ namespace cryptonote
     cryptonote_connection_context(): m_state(state_before_handshake), m_remote_blockchain_height(0), m_last_response_height(0),
         m_expected_heights_start(0), m_last_request_time(boost::date_time::not_a_date_time), m_callback_request_count(0),
         m_last_known_hash(crypto::null_hash), m_pruning_seed(0), m_rpc_port(0), m_rpc_credits_per_hash(0), m_anchor(false), m_score(0),
-        m_expect_response(0), m_expect_height(0), m_num_requested(0) {}
+        m_expect_response(0), m_expect_height(0), m_num_requested(0), m_checkpoint_sent(0), m_checkpoint_due(false),
+        m_conflict_time(boost::date_time::not_a_date_time) {}
 
     enum state
     {
@@ -118,6 +121,11 @@ namespace cryptonote
     size_t m_num_requested;
     copyable_atomic m_new_stripe_notification{0};
     copyable_atomic m_idle_peer_notification{0};
+    // Ombre: signed checkpoints
+    std::vector<std::chrono::steady_clock::time_point> m_checkpoint_times; //!< when the peer sent one, within the last minute
+    uint64_t m_checkpoint_sent;                                            //!< the last one that the peer got because its own was older
+    bool m_checkpoint_due;                                                 //!< the peer gets our last one with the next callback
+    boost::posix_time::ptime m_conflict_time;                              //!< since when its chain has lacked our last final one
   };
 
   inline std::string get_protocol_state_string(cryptonote_connection_context::state s)

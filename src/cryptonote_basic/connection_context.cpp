@@ -65,6 +65,8 @@ namespace cryptonote
       return 1024 * 1024; // 1 MB
     case cryptonote::NOTIFY_GET_TXPOOL_COMPLEMENT::ID:
       return 1024 * 1024 * 4; // 4 MB
+    case cryptonote::NOTIFY_CHECKPOINT::ID:
+      return 1024; // 1 kB, a record with five signatures has 416 bytes
     default:
       break;
     };

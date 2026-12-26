@@ -127,6 +127,11 @@ try:
     version = re.search(r'#define DEF_MONERO_VERSION "([^"]+)"', vfile)[1]
     name = re.search(r'#define DEF_MONERO_RELEASE_NAME "([^"]+)"', vfile)[1]
     head = subprocess.run(["git", "rev-parse", "--short=9", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+    # a commit with a tag like v2.0.0-p2 goes by that name, see cmake/GitVersion.cmake
+    tag_names = subprocess.run(["git", "tag", "-l", "--sort=version:refname", "--points-at", "HEAD"],
+                               capture_output=True, text=True, check=True).stdout
+    tag_names = re.findall(r"^v[0-9.]+(?:-((?:p|rc)\d\d?))?$", tag_names, re.M)
+    head = "release" if "" in tag_names else tag_names[-1] if tag_names else head
     line = f"Ombre '{name}' (v{version}-{head})"
     for b in PROGRAMS[:3]:
         out = subprocess.run([f"{BIN}/{b}", "--version"], capture_output=True, text=True, env=ENV).stdout.strip()

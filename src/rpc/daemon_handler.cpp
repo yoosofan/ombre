@@ -32,6 +32,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 
 #include <boost/uuid/nil_generator.hpp>
@@ -538,7 +539,13 @@ namespace rpc
 
   void DaemonHandler::handle(const GetInfo::Request& req, GetInfo::Response& res)
   {
-    res.info.height = m_core.get_current_blockchain_height();
+    {
+      // Ombre: all this belongs to one block, which a switch to a signed checkpoint may take away
+      const std::lock_guard<Blockchain> lock(m_core.get_blockchain_storage());
+      m_core.get_blockchain_top(res.info.top_block_height, res.info.top_block_hash, res.info.wide_cumulative_difficulty);
+      res.info.height = res.info.top_block_height + 1;
+      res.info.adjusted_time = m_core.get_blockchain_storage().get_adjusted_time(res.info.height);
+    }
 
     res.info.target_height = m_core.get_target_blockchain_height();
 
@@ -546,8 +553,6 @@ namespace rpc
     {
       res.info.target_height = res.info.height;
     }
-
-    m_core.get_blockchain_top(res.info.top_block_height, res.info.top_block_hash);
 
     auto& chain = m_core.get_blockchain_storage();
 
@@ -573,11 +578,9 @@ namespace rpc
     res.info.mainnet = m_core.get_nettype() == MAINNET;
     res.info.testnet = m_core.get_nettype() == TESTNET;
     res.info.stagenet = m_core.get_nettype() == STAGENET;
-    res.info.wide_cumulative_difficulty = m_core.get_blockchain_storage().get_db().get_block_cumulative_difficulty(res.info.height - 1);
     res.info.cumulative_difficulty = (res.info.wide_cumulative_difficulty & 0xffffffffffffffff).convert_to<uint64_t>();
     res.info.block_size_limit = res.info.block_weight_limit = m_core.get_blockchain_storage().get_current_cumulative_block_weight_limit();
     res.info.block_size_median = res.info.block_weight_median = m_core.get_blockchain_storage().get_current_cumulative_block_weight_median();
-    res.info.adjusted_time = m_core.get_blockchain_storage().get_adjusted_time(res.info.height);
     res.info.start_time = m_restricted ? 0 : (uint64_t)m_core.get_start_time();
     res.info.version = m_restricted ? "" : MONERO_VERSION;
 

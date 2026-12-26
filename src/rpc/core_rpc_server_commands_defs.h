@@ -88,7 +88,7 @@ namespace cryptonote
 // advance which version they will stop working with
 // Don't go over 32767 for any of these
 #define CORE_RPC_VERSION_MAJOR 3
-#define CORE_RPC_VERSION_MINOR 16
+#define CORE_RPC_VERSION_MINOR 17
 #define MAKE_CORE_RPC_VERSION(major,minor) (((major)<<16)|(minor))
 #define CORE_RPC_VERSION MAKE_CORE_RPC_VERSION(CORE_RPC_VERSION_MAJOR, CORE_RPC_VERSION_MINOR)
 
@@ -744,6 +744,9 @@ namespace cryptonote
       std::string version;
       bool synchronized;
       bool restricted;
+      uint64_t checkpoint_height;  // Ombre: of the last final signed checkpoint, 0 if there is none
+      std::string checkpoint_hash; // of its block
+      uint64_t checkpoint_pending; // height of a newer one whose block is not on the main chain yet, 0 if there is none
 
       BEGIN_KV_SERIALIZE_MAP()
         KV_SERIALIZE_PARENT(rpc_access_response_base)
@@ -786,6 +789,9 @@ namespace cryptonote
         KV_SERIALIZE(version)
         KV_SERIALIZE(synchronized)
         KV_SERIALIZE(restricted)
+        KV_SERIALIZE(checkpoint_height)
+        KV_SERIALIZE(checkpoint_hash)
+        KV_SERIALIZE(checkpoint_pending)
       END_KV_SERIALIZE_MAP()
     };
     typedef epee::misc_utils::struct_init<response_t> response;
@@ -2165,6 +2171,68 @@ namespace cryptonote
       BEGIN_KV_SERIALIZE_MAP()
         KV_SERIALIZE_PARENT(rpc_access_response_base)
         KV_SERIALIZE(histogram)
+      END_KV_SERIALIZE_MAP()
+    };
+    typedef epee::misc_utils::struct_init<response_t> response;
+  };
+
+  // Ombre: the last final signed checkpoint, with what is needed to check it, see docs/SIGNED_CHECKPOINTS.md
+  struct COMMAND_RPC_GET_CHECKPOINT
+  {
+    struct request_t: public rpc_request_base
+    {
+      BEGIN_KV_SERIALIZE_MAP()
+        KV_SERIALIZE_PARENT(rpc_request_base)
+      END_KV_SERIALIZE_MAP()
+    };
+    typedef epee::misc_utils::struct_init<request_t> request;
+
+    struct response_t: public rpc_response_base
+    {
+      uint64_t checkpoint_height;  // these three are the same as in get_info
+      std::string checkpoint_hash;
+      uint64_t checkpoint_pending;
+      std::string record;          // of the final one, with all signatures that this node knows, in hex
+      uint64_t app_id;             // of the contract on Algorand that the signers vote in
+
+      BEGIN_KV_SERIALIZE_MAP()
+        KV_SERIALIZE_PARENT(rpc_response_base)
+        KV_SERIALIZE(checkpoint_height)
+        KV_SERIALIZE(checkpoint_hash)
+        KV_SERIALIZE(checkpoint_pending)
+        KV_SERIALIZE(record)
+        KV_SERIALIZE(app_id)
+      END_KV_SERIALIZE_MAP()
+    };
+    typedef epee::misc_utils::struct_init<response_t> response;
+  };
+
+  // Ombre: for the signer that this node belongs to. A record without signatures is a decision of the contract, which the
+  // node follows at once. It forgets a decision when it stops, unless three signatures have made it complete, so the signer
+  // hands over the last one again. A record with the signer's own signature goes to the other nodes, if the checkpoint is
+  // final here.
+  struct COMMAND_RPC_SUBMIT_CHECKPOINT
+  {
+    struct request_t: public rpc_request_base
+    {
+      std::string record; // in hex
+
+      BEGIN_KV_SERIALIZE_MAP()
+        KV_SERIALIZE_PARENT(rpc_request_base)
+        KV_SERIALIZE(record)
+      END_KV_SERIALIZE_MAP()
+    };
+    typedef epee::misc_utils::struct_init<request_t> request;
+
+    struct response_t: public rpc_response_base
+    {
+      std::string state;   // final, pending or refused
+      uint64_t signatures; // how many this node knows for this checkpoint
+
+      BEGIN_KV_SERIALIZE_MAP()
+        KV_SERIALIZE_PARENT(rpc_response_base)
+        KV_SERIALIZE(state)
+        KV_SERIALIZE(signatures)
       END_KV_SERIALIZE_MAP()
     };
     typedef epee::misc_utils::struct_init<response_t> response;

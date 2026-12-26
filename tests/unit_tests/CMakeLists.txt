@@ -83,6 +83,7 @@ set(unit_tests_sources
   scaling_2021.cpp
   serialization.cpp
   sha256.cpp
+  signed_checkpoints.cpp
   slow_memmem.cpp
   subaddress.cpp
   test_tx_utils.cpp

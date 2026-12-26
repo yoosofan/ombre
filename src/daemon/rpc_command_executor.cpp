@@ -529,6 +529,11 @@ bool t_rpc_command_executor::show_status() {
     % (unsigned)ires.incoming_connections_count
   ;
 
+  if (ires.checkpoint_height)
+    str << ", checkpoint " << ires.checkpoint_height;
+  if (ires.checkpoint_pending)
+    str << ", checkpoint " << ires.checkpoint_pending << " pending";
+
   // restricted RPC does not disclose start time
   if (ires.start_time)
   {

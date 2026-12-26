@@ -28,6 +28,7 @@
 // 
 // Parts of this file are originally copyright (c) 2012-2013 The Cryptonote developers
 
+#include <mutex>
 #include <boost/preprocessor/stringize.hpp>
 #include <boost/uuid/nil_generator.hpp>
 #include <boost/filesystem.hpp>
@@ -517,8 +518,14 @@ namespace cryptonote
     const bool restricted = m_restricted && ctx;
 
     crypto::hash top_hash;
-    m_core.get_blockchain_top(res.height, top_hash);
-    ++res.height; // turn top block height into blockchain height
+    difficulty_type cumulative_difficulty;
+    {
+      // Ombre: all this belongs to one block, which a switch to a signed checkpoint may take away
+      const std::lock_guard<Blockchain> lock(m_core.get_blockchain_storage());
+      m_core.get_blockchain_top(res.height, top_hash, cumulative_difficulty);
+      ++res.height; // turn top block height into blockchain height
+      res.adjusted_time = m_core.get_blockchain_storage().get_adjusted_time(res.height);
+    }
     res.top_block_hash = string_tools::pod_to_hex(top_hash);
     res.target_height = m_p2p.get_payload_object().is_synchronized() ? 0 : m_core.get_target_blockchain_height();
     store_difficulty(m_core.get_blockchain_storage().get_difficulty_for_next_block(), res.difficulty, res.wide_difficulty, res.difficulty_top64);
@@ -538,11 +545,9 @@ namespace cryptonote
     res.testnet = net_type == TESTNET;
     res.stagenet = net_type == STAGENET;
     res.nettype = net_type == MAINNET ? "mainnet" : net_type == TESTNET ? "testnet" : net_type == STAGENET ? "stagenet" : "fakechain";
-    store_difficulty(m_core.get_blockchain_storage().get_db().get_block_cumulative_difficulty(res.height - 1),
-        res.cumulative_difficulty, res.wide_cumulative_difficulty, res.cumulative_difficulty_top64);
+    store_difficulty(cumulative_difficulty, res.cumulative_difficulty, res.wide_cumulative_difficulty, res.cumulative_difficulty_top64);
     res.block_size_limit = res.block_weight_limit = m_core.get_blockchain_storage().get_current_cumulative_block_weight_limit();
     res.block_size_median = res.block_weight_median = m_core.get_blockchain_storage().get_current_cumulative_block_weight_median();
-    res.adjusted_time = m_core.get_blockchain_storage().get_adjusted_time(res.height);
 
     res.start_time = restricted ? 0 : (uint64_t)m_core.get_start_time();
     res.free_space = restricted ? std::numeric_limits<uint64_t>::max() : m_core.get_free_space();
@@ -570,6 +575,12 @@ namespace cryptonote
     res.synchronized = check_core_ready();
     res.busy_syncing = m_p2p.get_payload_object().is_busy_syncing();
     res.restricted = restricted;
+
+    boost::optional<signed_checkpoint> last_final, pending;
+    m_core.get_blockchain_storage().get_followed_checkpoints(last_final, pending);
+    res.checkpoint_height = last_final ? last_final->height : 0;
+    res.checkpoint_hash = last_final ? string_tools::pod_to_hex(last_final->hash) : "";
+    res.checkpoint_pending = pending ? pending->height : 0;
 
     res.status = CORE_RPC_STATUS_OK;
     return true;
@@ -2996,6 +3007,66 @@ namespace cryptonote
     res.target_height = m_p2p.get_payload_object().is_synchronized() ? 0 : m_core.get_target_blockchain_height();
     for (const auto &hf : m_core.get_blockchain_storage().get_hardforks())
        res.hard_forks.push_back({hf.version, hf.height});
+    res.status = CORE_RPC_STATUS_OK;
+    return true;
+  }
+  //------------------------------------------------------------------------------------------------------------------------------
+  bool core_rpc_server::on_get_checkpoint(const COMMAND_RPC_GET_CHECKPOINT::request& req, COMMAND_RPC_GET_CHECKPOINT::response& res, epee::json_rpc::error& error_resp, const connection_context *ctx)
+  {
+    RPC_TRACKER(get_checkpoint);
+    bool r = false;
+    if (use_bootstrap_daemon_if_necessary<COMMAND_RPC_GET_CHECKPOINT>(invoke_http_mode::JON_RPC, "get_checkpoint", req, res, r))
+      return r;
+
+    const signed_checkpoints &checkpoints = m_core.get_blockchain_storage().get_signed_checkpoints();
+    boost::optional<signed_checkpoint> last_final, pending;
+    m_core.get_blockchain_storage().get_followed_checkpoints(last_final, pending);
+    res.checkpoint_height = last_final ? last_final->height : 0;
+    res.checkpoint_hash = last_final ? string_tools::pod_to_hex(last_final->hash) : "";
+    res.checkpoint_pending = pending ? pending->height : 0;
+    res.record = last_final ? string_tools::buff_to_hex_nodelimer(checkpoints.find(*last_final).to_blob()) : "";
+    res.app_id = checkpoints.get_app_id(last_final ? last_final->height : m_core.get_current_blockchain_height());
+    res.status = CORE_RPC_STATUS_OK;
+    return true;
+  }
+  //------------------------------------------------------------------------------------------------------------------------------
+  bool core_rpc_server::on_submit_checkpoint(const COMMAND_RPC_SUBMIT_CHECKPOINT::request& req, COMMAND_RPC_SUBMIT_CHECKPOINT::response& res, epee::json_rpc::error& error_resp, const connection_context *ctx)
+  {
+    RPC_TRACKER(submit_checkpoint);
+    if (!m_core.is_checkpoint_signer())
+    {
+      error_resp.code = CORE_RPC_ERROR_CODE_RESTRICTED;
+      error_resp.message = "This node was started without --checkpoint-signer";
+      return false;
+    }
+    blobdata blob;
+    checkpoint_record record;
+    if (!string_tools::parse_hexstr_to_binbuff(req.record, blob) || !checkpoint_record::from_blob(blob, record))
+    {
+      error_resp.code = CORE_RPC_ERROR_CODE_WRONG_PARAM;
+      error_resp.message = "This is not the record of a checkpoint";
+      return false;
+    }
+    const signed_checkpoints &checkpoints = m_core.get_blockchain_storage().get_signed_checkpoints();
+    if (!checkpoints.is_in_force(record.body))
+    {
+      error_resp.code = CORE_RPC_ERROR_CODE_WRONG_PARAM;
+      error_resp.message = "The signer list of this checkpoint is not in force at its height";
+      return false;
+    }
+
+    // A signer signs what its own node holds as final, and nothing else
+    const checkpoint_state state = m_core.follow_signed_checkpoint(record.body);
+    std::string reason;
+    if (state == checkpoint_state::final && !record.signatures.empty() &&
+        m_core.handle_checkpoint(blob, boost::uuids::nil_uuid(), reason) == signed_checkpoints::verdict::wrong_signature)
+    {
+      error_resp.code = CORE_RPC_ERROR_CODE_WRONG_PARAM;
+      error_resp.message = "Wrong signature: " + reason;
+      return false;
+    }
+    res.state = to_string(state);
+    res.signatures = checkpoints.find(record.body).signatures.size();
     res.status = CORE_RPC_STATUS_OK;
     return true;
   }

@@ -75,7 +75,7 @@ public:
   virtual bool is_synchronized() const final { return true; }
   void on_synchronized(){}
   void safesyncmode(const bool){}
-  virtual uint64_t get_current_blockchain_height() const final {return 1;}
+  virtual uint64_t get_current_blockchain_height() const override {return 1;}
   void set_target_blockchain_height(uint64_t) {}
   bool init(const boost::program_options::variables_map& vm) {return true ;}
   bool deinit(){return true;}
@@ -83,6 +83,7 @@ public:
   bool have_block(const crypto::hash& id, int *where = NULL) const {return false;}
   bool have_block_unlocked(const crypto::hash& id, int *where = NULL) const {return false;}
   void get_blockchain_top(uint64_t& height, crypto::hash& top_id)const{height=0;top_id=crypto::null_hash;}
+  void get_blockchain_top(uint64_t& height, crypto::hash& top_id, cryptonote::difficulty_type& cumulative_difficulty)const{height=0;top_id=crypto::null_hash;cumulative_difficulty=0;}
   bool handle_incoming_tx(const cryptonote::blobdata& tx_blob, cryptonote::tx_verification_context& tvc, cryptonote::relay_method tx_relay, bool relayed) { return true; }
   bool handle_single_incoming_block(const cryptonote::blobdata& block_blob, const cryptonote::block *b, cryptonote::block_verification_context& bvc, cryptonote::pool_supplement& extra_block_txs, bool update_miner_blocktemplate = true) { return true; }
   bool handle_incoming_block(const cryptonote::blobdata& block_blob, const cryptonote::block *block, cryptonote::block_verification_context& bvc, bool update_miner_blocktemplate = true) { return true; }
@@ -123,6 +124,9 @@ public:
   bool get_txpool_complement(const std::vector<crypto::hash> &hashes, std::vector<cryptonote::blobdata> &txes) { return false; }
   bool get_pool_transaction_hashes(std::vector<crypto::hash>& txs, bool include_unrelayed_txes = true) const { return false; }
   crypto::hash get_block_id_by_height(uint64_t height) const { return crypto::null_hash; }
+  cryptonote::signed_checkpoints::verdict handle_checkpoint(const cryptonote::blobdata& record, const boost::uuids::uuid& source, std::string& reason) { return cryptonote::signed_checkpoints::verdict::ignored; }
+  uint64_t get_last_checkpoint(cryptonote::blobdata* record = NULL) const { return 0; }
+  uint64_t get_final_checkpoint_height() const { return 0; }
   void stop() {}
 };
 
@@ -1286,6 +1290,438 @@ TEST(cryptonote_protocol_handler, race_condition)
     w.join();
   }
   remove_tree(dir);
+}
+
+namespace
+{
+  // A core with 21 blocks (heights 0 to 20) that knows a signed checkpoint, or gives the verdict that the test wants
+  struct checkpoint_core: public test_core
+  {
+    cryptonote::signed_checkpoints::verdict verdict = cryptonote::signed_checkpoints::verdict::kept;
+    std::vector<cryptonote::blobdata> records;
+    uint64_t last_height = 0, final_height = 0, target = 0;
+    std::vector<uint64_t> alternative;                    // heights of the other chain's blocks that it has taken in
+    std::unordered_set<crypto::hash> alternative_ids;
+    std::pair<uint64_t, uint64_t> becomes_final{0, 0};    // with this alternative block, a checkpoint at this height
+
+    static crypto::hash id(uint64_t height, uint8_t chain = 0)
+    {
+      crypto::hash hash{};
+      hash.data[0] = chain;
+      hash.data[1] = height + 1;
+      return hash;
+    }
+    uint64_t get_current_blockchain_height() const override { return 21; }
+    void get_blockchain_top(uint64_t& height, crypto::hash& top_id, cryptonote::difficulty_type& cumulative_difficulty) const { height = 20; top_id = id(20); cumulative_difficulty = 21; }
+    crypto::hash get_block_id_by_height(uint64_t height) const { return height <= 20 ? id(height) : crypto::null_hash; }
+    bool have_block(const crypto::hash& block, int *where = NULL) const { return have_block_unlocked(block, where); }
+    bool have_block_unlocked(const crypto::hash& block, int *where = NULL) const
+    {
+      if (where)
+        *where = HAVE_BLOCK_MAIN_CHAIN;
+      return block.data[0] == 0 || alternative_ids.count(block);
+    }
+    size_t get_block_sync_size(uint64_t height) const { return 4; }
+    bool handle_incoming_block(const cryptonote::blobdata& blob, const cryptonote::block*, cryptonote::block_verification_context& bvc, cryptonote::pool_supplement&, bool)
+    {
+      cryptonote::block block;
+      crypto::hash hash;
+      EXPECT_TRUE(cryptonote::parse_and_validate_block_from_blob(blob, block, hash));
+      const uint64_t height = cryptonote::get_block_height(block);
+      bvc.m_below_checkpoint = height <= final_height;
+      bvc.m_marked_as_orphaned = !bvc.m_below_checkpoint && !have_block(block.prev_id);
+      if (bvc.m_below_checkpoint || bvc.m_marked_as_orphaned)
+        return false;
+      alternative.push_back(height);
+      alternative_ids.insert(hash);
+      if (height == becomes_final.first)
+        final_height = becomes_final.second;
+      return true;
+    }
+    uint64_t prevalidate_block_hashes(uint64_t height, const std::vector<crypto::hash> &hashes, const std::vector<uint64_t> &weights) { return hashes.size(); }
+    void set_target_blockchain_height(uint64_t height) { target = height; }
+    uint64_t get_target_blockchain_height() const { return target; }
+
+    cryptonote::signed_checkpoints::verdict handle_checkpoint(const cryptonote::blobdata& record, const boost::uuids::uuid& source, std::string& reason)
+    {
+      records.push_back(record);
+      return verdict;
+    }
+    uint64_t get_last_checkpoint(cryptonote::blobdata* record = NULL) const
+    {
+      if (record)
+        *record = "record " + std::to_string(last_height);
+      return last_height;
+    }
+    uint64_t get_final_checkpoint_height() const { return final_height; }
+  };
+
+  void set_address(cryptonote::cryptonote_connection_context& context, const epee::net_utils::network_address& address)
+  {
+    static_cast<epee::net_utils::connection_context_base&>(context) = {boost::uuids::random_generator()(), address, true, false};
+  }
+
+  // Three peers. What the handler wants to do to them is only written down.
+  struct checkpoint_network: public nodetool::p2p_endpoint_stub<cryptonote::cryptonote_connection_context>
+  {
+    std::vector<cryptonote::cryptonote_connection_context> peers;
+    std::vector<std::pair<boost::uuids::uuid, int>> sent;   // to whom, which command
+    std::vector<boost::uuids::uuid> dropped, callbacks;
+    unsigned fails = 0;
+
+    checkpoint_network(): peers(3)
+    {
+      for (size_t i = 0; i < peers.size(); ++i)
+      {
+        set_address(peers[i], MAKE_IPV4_ADDRESS(1, 2, 3, uint8_t(i + 1)));
+        peers[i].m_state = cryptonote::cryptonote_connection_context::state_normal;
+      }
+    }
+    bool relay_notify_to_list(int command, epee::levin::message_writer message, std::vector<std::pair<epee::net_utils::zone, boost::uuids::uuid>> connections) override
+    {
+      for (const auto &connection : connections)
+        sent.push_back({connection.second, command});
+      return true;
+    }
+    bool invoke_notify_to_peer(int command, epee::levin::message_writer message, const epee::net_utils::connection_context_base& context) override
+    {
+      sent.push_back({context.m_connection_id, command});
+      return true;
+    }
+    bool drop_connection(const epee::net_utils::connection_context_base& context) override
+    {
+      dropped.push_back(context.m_connection_id);
+      return true;
+    }
+    void request_callback(const epee::net_utils::connection_context_base& context) override { callbacks.push_back(context.m_connection_id); }
+    void for_each_connection(std::function<bool(cryptonote::cryptonote_connection_context&, nodetool::peerid_type, uint32_t)> f) override
+    {
+      for (auto &peer : peers)
+        if (!f(peer, 1, 0))
+          return;
+    }
+    bool add_host_fail(const epee::net_utils::network_address &address, unsigned int score) override { fails += score; return true; }
+  };
+
+  struct checkpoint_protocol: public ::testing::Test
+  {
+    typedef cryptonote::cryptonote_connection_context context_t;
+    typedef cryptonote::signed_checkpoints::verdict verdict;
+    checkpoint_core core;
+    checkpoint_network network;
+    cryptonote::t_cryptonote_protocol_handler<checkpoint_core> handler{core, &network};
+
+    // as if a peer had sent it
+    template<typename T>
+    int receive(typename T::request &arg, context_t &context)
+    {
+      epee::byte_slice data;
+      epee::serialization::store_t_to_binary(arg, data);
+      epee::byte_stream out;
+      bool handled = false;
+      return handler.handle_invoke_map(true, T::ID, epee::to_span(data), out, context, handled);
+    }
+    int receive_record(context_t &context, const std::string &text = "anything")
+    {
+      cryptonote::NOTIFY_CHECKPOINT::request arg{};
+      arg.record = text;
+      return receive<cryptonote::NOTIFY_CHECKPOINT>(arg, context);
+    }
+    // the peer's chain: ours up to `split`, and another one from there to `top`
+    int receive_chain(context_t &context, uint64_t start, uint64_t split, uint64_t top)
+    {
+      cryptonote::NOTIFY_RESPONSE_CHAIN_ENTRY::request arg{};
+      arg.start_height = start;
+      arg.total_height = top + 1;
+      for (uint64_t height = start; height <= top; ++height)
+        arg.m_block_ids.push_back(checkpoint_core::id(height, height > split));
+      context.m_expect_response = cryptonote::NOTIFY_RESPONSE_CHAIN_ENTRY::ID;
+      context.m_expect_height = 21;
+      context.m_state = context_t::state_synchronizing;
+      return receive<cryptonote::NOTIFY_RESPONSE_CHAIN_ENTRY>(arg, context);
+    }
+    bool sync(context_t &context, uint64_t checkpoint_height, bool handshake)
+    {
+      cryptonote::CORE_SYNC_DATA data{};
+      data.current_height = 21;
+      data.top_id = checkpoint_core::id(20);
+      data.checkpoint_height = checkpoint_height;
+      return handler.process_payload_sync_data(data, context, handshake);
+    }
+  };
+}
+
+TEST_F(checkpoint_protocol, wrong_records)
+{
+  for (const verdict v : {verdict::ignored, verdict::kept, verdict::complete})
+  {
+    core.verdict = v;
+    EXPECT_GE(receive_record(network.peers[0], "record"), 0);
+  }
+  EXPECT_EQ(core.records, std::vector<cryptonote::blobdata>(3, "record"));
+  EXPECT_TRUE(network.dropped.empty());
+  EXPECT_EQ(network.fails, 0);
+
+  // a wrong format closes the connection
+  core.verdict = verdict::wrong_format;
+  EXPECT_LT(receive_record(network.peers[0]), 0);
+  EXPECT_EQ(network.dropped.size(), 1);
+  EXPECT_LE(network.fails, 1);
+
+  // a wrong signature blocks the host at once
+  network.fails = 0;
+  core.verdict = verdict::wrong_signature;
+  EXPECT_LT(receive_record(network.peers[1]), 0);
+  EXPECT_EQ(network.dropped.size(), 2);
+  EXPECT_EQ(network.dropped[1], network.peers[1].m_connection_id);
+  EXPECT_GT(network.fails, P2P_IP_FAILS_BEFORE_BLOCK);
+
+  // a message that nobody can read closes the connection, too
+  const std::string nonsense = "nonsense";
+  epee::byte_stream out;
+  bool handled = false;
+  EXPECT_LT(handler.handle_invoke_map(true, cryptonote::NOTIFY_CHECKPOINT::ID, epee::strspan<uint8_t>(nonsense), out, network.peers[2], handled), 0);
+  EXPECT_EQ(cryptonote::cryptonote_connection_context::get_max_bytes(cryptonote::NOTIFY_CHECKPOINT::ID), 1024);
+}
+
+TEST_F(checkpoint_protocol, the_61st_record_within_a_minute)
+{
+  context_t &peer = network.peers[0];
+  for (int i = 0; i < 60; ++i)
+    EXPECT_GE(receive_record(peer), 0);
+  EXPECT_GE(receive_record(network.peers[1]), 0);   // each peer has its own limit
+  EXPECT_EQ(core.records.size(), 61);
+  EXPECT_LT(receive_record(peer), 0);
+  EXPECT_EQ(core.records.size(), 61);
+  EXPECT_EQ(network.dropped, std::vector<boost::uuids::uuid>{peer.m_connection_id});
+  EXPECT_LE(network.fails, 1);
+
+  // a minute after the first one, there is room for another one
+  peer.m_checkpoint_times.front() -= std::chrono::minutes(1);
+  EXPECT_GE(receive_record(peer), 0);
+  EXPECT_LT(receive_record(peer), 0);
+}
+
+TEST_F(checkpoint_protocol, before_the_handshake_and_over_hidden_networks)
+{
+  network.peers[0].m_state = context_t::state_before_handshake;
+  EXPECT_GE(receive_record(network.peers[0]), 0);
+  context_t hidden;
+  set_address(hidden, net::tor_address::unknown());
+  hidden.m_state = context_t::state_normal;
+  EXPECT_GE(receive_record(hidden), 0);
+  EXPECT_TRUE(core.records.empty());
+
+  // but a peer that is synchronizing may send them, and gets them
+  network.peers[1].m_state = context_t::state_synchronizing;
+  EXPECT_GE(receive_record(network.peers[1]), 0);
+  EXPECT_EQ(core.records.size(), 1);
+
+  core.last_height = 15;
+  EXPECT_TRUE(sync(hidden, 0, false));
+  EXPECT_TRUE(network.callbacks.empty());
+}
+
+TEST_F(checkpoint_protocol, goes_to_all_other_peers)
+{
+  cryptonote::NOTIFY_CHECKPOINT::request arg{};
+  arg.record = "record";
+  cryptonote::i_cryptonote_protocol &protocol = handler;
+  const auto sent_to = [this](std::initializer_list<int> peers) {
+    std::vector<std::pair<boost::uuids::uuid, int>> list;
+    for (const int i : peers)
+      list.push_back({network.peers[i].m_connection_id, cryptonote::NOTIFY_CHECKPOINT::ID});
+    return network.sent == list;
+  };
+  EXPECT_TRUE(protocol.relay_checkpoint(arg, network.peers[1].m_connection_id));
+  EXPECT_TRUE(sent_to({0, 2}));
+
+  // from the own signer it goes to everybody who is not behind a hidden network
+  network.sent.clear();
+  set_address(network.peers[2], net::tor_address::unknown());
+  EXPECT_TRUE(protocol.relay_checkpoint(arg, boost::uuids::nil_uuid()));
+  EXPECT_TRUE(sent_to({0, 1}));
+}
+
+TEST_F(checkpoint_protocol, a_peer_with_an_older_one_gets_the_newer_one_once)
+{
+  cryptonote::CORE_SYNC_DATA data{};
+  EXPECT_TRUE(handler.get_payload_sync_data(data));
+  EXPECT_EQ(data.checkpoint_height, 0);
+  context_t &peer = network.peers[0];
+  peer.m_state = context_t::state_before_handshake;
+
+  // nothing to send
+  EXPECT_TRUE(sync(peer, 0, true));
+  EXPECT_TRUE(network.callbacks.empty());
+
+  core.last_height = 15;
+  EXPECT_TRUE(handler.get_payload_sync_data(data));
+  EXPECT_EQ(data.checkpoint_height, 15);
+  peer.m_state = context_t::state_before_handshake;
+  EXPECT_TRUE(sync(peer, 10, true));
+  // not before the response to the handshake is out
+  EXPECT_TRUE(network.sent.empty());
+  ASSERT_EQ(network.callbacks.size(), 1);
+  EXPECT_TRUE(handler.on_callback(peer));
+  ASSERT_EQ(network.sent.size(), 1);
+  EXPECT_EQ(network.sent[0].first, peer.m_connection_id);
+  EXPECT_EQ(network.sent[0].second, int(cryptonote::NOTIFY_CHECKPOINT::ID));
+
+  // an old node, or one with --no-notary, states 0 forever; it does not get the same one every minute
+  EXPECT_TRUE(sync(peer, 10, false));
+  EXPECT_EQ(network.callbacks.size(), 1);
+  core.last_height = 20;
+  EXPECT_TRUE(sync(peer, 20, false));
+  EXPECT_EQ(network.callbacks.size(), 1);
+  EXPECT_TRUE(sync(peer, 25, false));
+  EXPECT_EQ(network.callbacks.size(), 1);
+  EXPECT_TRUE(sync(peer, 15, false));
+  EXPECT_EQ(network.callbacks.size(), 2);
+
+  // also while its blocks are coming in
+  core.last_height = 25;
+  peer.m_state = context_t::state_synchronizing;
+  EXPECT_TRUE(sync(peer, 20, false));
+  EXPECT_EQ(network.callbacks.size(), 3);
+}
+
+TEST_F(checkpoint_protocol, a_chain_without_the_final_one_is_left_alone)
+{
+  context_t &peer = network.peers[0];
+  const auto wants_blocks = [&]() {
+    const bool r = !network.sent.empty() && network.sent.back().second == cryptonote::NOTIFY_REQUEST_GET_OBJECTS::ID;
+    network.sent.clear();
+    return r;
+  };
+  network.peers[1].m_remote_blockchain_height = 23;
+
+  // no checkpoint: any chain is worth a look
+  EXPECT_GE(receive_chain(peer, 8, 10, 30), 0);
+  EXPECT_TRUE(wants_blocks());
+  EXPECT_EQ(core.target, 31);
+  // it branches off above the final one, or right on top of it
+  core.final_height = 9;
+  EXPECT_GE(receive_chain(peer, 8, 10, 30), 0);
+  EXPECT_TRUE(wants_blocks());
+  core.final_height = 10;
+  EXPECT_GE(receive_chain(peer, 8, 10, 30), 0);
+  EXPECT_TRUE(wants_blocks());
+  // the list begins above the checkpoint, with a block that we have
+  EXPECT_GE(receive_chain(peer, 12, 12, 30), 0);
+  EXPECT_TRUE(wants_blocks());
+
+  // one block lower: its blocks are not wanted, its height is not our target, but it stays connected
+  core.final_height = 11;
+  for (int i = 0; i < 5; ++i)
+  {
+    EXPECT_GE(receive_chain(peer, 8, 10, 30), 0);
+    EXPECT_FALSE(wants_blocks());
+    EXPECT_EQ(core.target, 23);
+    EXPECT_EQ(peer.m_state, context_t::state_normal);
+    EXPECT_TRUE(peer.m_needed_objects.empty());
+  }
+  // also if its list ends below the checkpoint
+  core.final_height = 20;
+  EXPECT_GE(receive_chain(peer, 8, 10, 15), 0);
+  EXPECT_FALSE(wants_blocks());
+  EXPECT_TRUE(network.dropped.empty());
+  EXPECT_EQ(network.fails, 0);
+
+  // when it follows the checkpoint within ten minutes, all is well
+  peer.m_conflict_time -= boost::posix_time::minutes(9);
+  EXPECT_GE(receive_chain(peer, 8, 10, 30), 0);
+  EXPECT_TRUE(network.dropped.empty());
+  EXPECT_GE(receive_chain(peer, 20, 20, 30), 0);
+  EXPECT_TRUE(wants_blocks());
+  EXPECT_TRUE(peer.m_conflict_time == boost::date_time::not_a_date_time);
+
+  // when it does not, it has to go
+  EXPECT_GE(receive_chain(peer, 8, 10, 30), 0);
+  EXPECT_TRUE(network.dropped.empty());
+  peer.m_conflict_time -= boost::posix_time::minutes(11);
+  EXPECT_LT(receive_chain(peer, 8, 10, 30), 0);
+  EXPECT_EQ(network.dropped, std::vector<boost::uuids::uuid>{peer.m_connection_id});
+  EXPECT_LE(network.fails, 1);
+}
+
+TEST_F(checkpoint_protocol, a_checkpoint_overtakes_blocks_of_another_chain)
+{
+  // the other chain leaves ours after block 10
+  std::map<uint64_t, cryptonote::block> blocks;
+  std::vector<crypto::hash> ids{checkpoint_core::id(9), checkpoint_core::id(10)};
+  for (uint64_t height = 11; height <= 30; ++height)
+  {
+    cryptonote::block &block = blocks[height];
+    block.major_version = block.minor_version = 1;
+    block.timestamp = block.nonce = 0;
+    block.prev_id = ids.back();
+    block.miner_tx.version = 1;
+    block.miner_tx.vin.push_back(cryptonote::txin_gen{height});
+    crypto::hash hash;
+    do
+    {
+      ++block.nonce;
+      block.invalidate_hashes();
+      hash = cryptonote::get_block_hash(block);
+    } while (hash.data[0] == 0); // this would be one of ours
+    ids.push_back(hash);
+  }
+  const auto send_chain = [&](context_t &peer) {
+    cryptonote::NOTIFY_RESPONSE_CHAIN_ENTRY::request arg{};
+    arg.start_height = 9;
+    arg.total_height = 31;
+    arg.m_block_ids = ids;
+    peer.m_expect_response = cryptonote::NOTIFY_RESPONSE_CHAIN_ENTRY::ID;
+    peer.m_expect_height = 21;
+    peer.m_state = context_t::state_synchronizing;
+    EXPECT_GE(receive<cryptonote::NOTIFY_RESPONSE_CHAIN_ENTRY>(arg, peer), 0);
+  };
+  const auto send_blocks = [&](context_t &peer, uint64_t first, uint64_t last) {
+    ASSERT_EQ(peer.m_expect_response, int(cryptonote::NOTIFY_RESPONSE_GET_OBJECTS::ID));
+    ASSERT_EQ(peer.m_requested_objects.size(), last - first + 1);
+    ASSERT_EQ(peer.m_expect_height, first);
+    cryptonote::NOTIFY_RESPONSE_GET_OBJECTS::request arg{};
+    arg.current_blockchain_height = 31;
+    for (uint64_t height = first; height <= last; ++height)
+    {
+      arg.blocks.push_back({});
+      arg.blocks.back().block = cryptonote::block_to_blob(blocks[height]);
+    }
+    EXPECT_GE(receive<cryptonote::NOTIFY_RESPONSE_GET_OBJECTS>(arg, peer), 0);
+  };
+  const auto is_left_alone = [&](const context_t &peer) {
+    return peer.m_state == context_t::state_normal && peer.m_expect_response == 0 && peer.m_needed_objects.empty() &&
+      peer.m_remote_blockchain_height == 0 && peer.m_conflict_time != boost::date_time::not_a_date_time;
+  };
+  context_t &first = network.peers[0], &second = network.peers[1];
+
+  // four blocks are on their way when ours at height 13 becomes final
+  send_chain(first);
+  core.final_height = 13;
+  send_blocks(first, 11, 14);
+  EXPECT_TRUE(core.alternative.empty());
+  EXPECT_TRUE(is_left_alone(first));
+  EXPECT_EQ(core.target, 0);
+
+  // Now two peers have this chain, and the checkpoint comes in between their blocks. The first one's thread takes in the
+  // blocks of both.
+  core.final_height = 0;
+  core.becomes_final = {14, 16};
+  send_chain(first);
+  send_chain(second);
+  send_blocks(second, 15, 18);
+  EXPECT_TRUE(core.alternative.empty());
+  send_blocks(first, 11, 14);
+  EXPECT_EQ(core.alternative, std::vector<uint64_t>({11, 12, 13, 14}));
+  EXPECT_EQ(core.final_height, 16);
+  send_blocks(first, 15, 18);
+  EXPECT_TRUE(is_left_alone(first));
+  EXPECT_EQ(core.alternative.size(), 4);
+
+  // nobody has done anything wrong
+  EXPECT_TRUE(network.dropped.empty());
+  EXPECT_EQ(network.fails, 0);
 }
 
 TEST(node_server, race_condition)

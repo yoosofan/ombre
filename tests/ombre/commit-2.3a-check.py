@@ -134,6 +134,11 @@ try:
     # 1. Binaries: versions, genesis transaction, unit names, fee message
     head = subprocess.run(["git", "rev-parse", "--short=9", "HEAD"],
                           capture_output=True, text=True, check=True).stdout.strip()
+    # a commit with a tag like v2.0.0-p2 goes by that name, see cmake/GitVersion.cmake
+    tag_names = subprocess.run(["git", "tag", "-l", "--sort=version:refname", "--points-at", "HEAD"],
+                               capture_output=True, text=True, check=True).stdout
+    tag_names = re.findall(r"^v[0-9.]+(?:-((?:p|rc)\d\d?))?$", tag_names, re.M)
+    head = "release" if "" in tag_names else tag_names[-1] if tag_names else head
     for b in map(program, ("monerod", "monero-wallet-cli", "monero-wallet-rpc")):
         out = subprocess.run([f"{BIN}/{b}", "--version"], capture_output=True, text=True, env=ENV).stdout.strip()
         check(f"{b} --version is v{VERSION}-{head}", f"(v{VERSION}-{head})" in out, out)

@@ -219,6 +219,20 @@ namespace cryptonote
   , "Keep alternative blocks on restart"
   , false
   };
+  static const command_line::arg_descriptor<bool> arg_no_notary  = {
+    "no-notary"
+  , "Ignore signed checkpoints, so that proof of work alone decides between two chains"
+  , false
+  };
+  static const command_line::arg_descriptor<bool> arg_checkpoint_signer  = {
+    "checkpoint-signer"
+  , "This node belongs to a checkpoint signer: allow the RPC method submit_checkpoint on the unrestricted port"
+  , false
+  };
+  static const command_line::arg_descriptor<std::vector<std::string>> arg_test_signer_list  = {
+    "test-signer-list"
+  , "For tests with --regtest: who signs checkpoints, as number:first_height:app_id:threshold:key,key,... with the keys in hex. Give this option once per list."
+  };
 
   //-----------------------------------------------------------------------------------------------
   core::core(i_cryptonote_protocol* pprotocol):
@@ -233,6 +247,7 @@ namespace cryptonote
               m_last_dns_checkpoints_update(0),
               m_last_json_checkpoints_update(0),
               m_disable_dns_checkpoints(false),
+              m_checkpoint_signer(false),
               m_update_download(0),
               m_nettype(UNDEFINED),
               m_update_available(false)
@@ -341,6 +356,9 @@ namespace cryptonote
     command_line::add_arg(desc, arg_reorg_notify);
     command_line::add_arg(desc, arg_block_rate_notify);
     command_line::add_arg(desc, arg_keep_alt_blocks);
+    command_line::add_arg(desc, arg_no_notary);
+    command_line::add_arg(desc, arg_checkpoint_signer);
+    command_line::add_arg(desc, arg_test_signer_list);
 
     miner::init_options(desc);
     BlockchainDB::init_options(desc);
@@ -407,6 +425,11 @@ namespace cryptonote
   void core::get_blockchain_top(uint64_t& height, crypto::hash& top_id) const
   {
     top_id = m_blockchain_storage.get_tail_id(height);
+  }
+  //-----------------------------------------------------------------------------------------------
+  void core::get_blockchain_top(uint64_t& height, crypto::hash& top_id, difficulty_type& cumulative_difficulty) const
+  {
+    top_id = m_blockchain_storage.get_tail_id(height, cumulative_difficulty);
   }
   //-----------------------------------------------------------------------------------------------
   bool core::get_blocks(uint64_t start_offset, size_t count, std::vector<std::pair<cryptonote::blobdata,block>>& blocks, std::vector<cryptonote::blobdata>& txs) const
@@ -482,6 +505,20 @@ namespace cryptonote
     bool prune_blockchain = command_line::get_arg(vm, arg_prune_blockchain);
     bool keep_alt_blocks = command_line::get_arg(vm, arg_keep_alt_blocks);
     bool keep_fakechain = command_line::get_arg(vm, arg_keep_fakechain);
+    const bool no_notary = command_line::get_arg(vm, arg_no_notary);
+    const std::vector<std::string> test_signer_lists = command_line::get_arg(vm, arg_test_signer_list);
+    m_checkpoint_signer = command_line::get_arg(vm, arg_checkpoint_signer);
+    CHECK_AND_ASSERT_MES(!(no_notary && m_checkpoint_signer), false, "--no-notary and --checkpoint-signer contradict each other");
+    CHECK_AND_ASSERT_MES(test_signer_lists.empty() || m_nettype == FAKECHAIN, false, "--test-signer-list works with --regtest only");
+    std::vector<signer_list> signer_lists = signed_checkpoints::get_lists(m_nettype);
+    for (const std::string &text : test_signer_lists)
+    {
+      signer_lists.emplace_back();
+      CHECK_AND_ASSERT_MES(signer_list::from_string(text, signer_lists.back()), false, "Wrong format of --test-signer-list: " << text);
+    }
+    if (no_notary)
+      signer_lists.clear();
+    CHECK_AND_ASSERT_MES(m_blockchain_storage.get_signed_checkpoints().init(m_nettype, signer_lists), false, "The lists of checkpoint signers are not possible");
 
     boost::filesystem::path folder(m_config_folder);
     // --regtest already appends "fake" through arg_data_dir. Some tests set
@@ -517,6 +554,8 @@ namespace cryptonote
       return false;
     }
 
+    const std::string signed_checkpoints_path = (folder / SIGNED_CHECKPOINTS_FILENAME).string();
+
     folder /= db->get_db_name();
     MGINFO("Loading blockchain from folder " << folder.string() << " ...");
 
@@ -534,6 +573,9 @@ namespace cryptonote
         MERROR("Failed to remove data file in " << filename);
         return false;
       }
+      // the stored checkpoint belongs to the chain that has just gone
+      boost::system::error_code ec;
+      boost::filesystem::remove(signed_checkpoints_path, ec);
     }
 
     try
@@ -719,6 +761,16 @@ namespace cryptonote
 
     if (!keep_alt_blocks && !m_blockchain_storage.get_db().is_read_only())
       m_blockchain_storage.get_db().drop_alt_blocks();
+
+    // Ombre: the last final signed checkpoint counts from the start, before any peer can offer another chain
+    if (!signer_lists.empty())
+    {
+      for (const signed_checkpoint &checkpoint : m_blockchain_storage.get_signed_checkpoints().load(signed_checkpoints_path))
+      {
+        const checkpoint_state state = follow_signed_checkpoint(checkpoint);
+        MGINFO("Signed checkpoint at height " << checkpoint.height << ", block " << checkpoint.hash << ": " << to_string(state));
+      }
+    }
 
     if (prune_blockchain)
     {
@@ -1447,6 +1499,55 @@ namespace cryptonote
       bvc,
       extra_block_txs,
       update_miner_blocktemplate);
+  }
+  //-----------------------------------------------------------------------------------------------
+  signed_checkpoints::verdict core::handle_checkpoint(const blobdata& record, const boost::uuids::uuid& source, std::string& reason)
+  {
+    const uint64_t top_height = get_current_blockchain_height() - 1;
+    const signed_checkpoints::outcome outcome = m_blockchain_storage.get_signed_checkpoints().add(record, top_height, signed_checkpoints::clock::now(), source.is_nil());
+    reason = outcome.reason;
+    if (!reason.empty())
+      MDEBUG("Record of a signed checkpoint not taken in: " << reason);
+
+    // the other nodes come first, because it may take a while to follow the checkpoint
+    if (!outcome.relay.empty())
+    {
+      NOTIFY_CHECKPOINT::request arg = {};
+      arg.record = outcome.relay;
+      m_pprotocol->relay_checkpoint(arg, source);
+    }
+    if (outcome.complete)
+      follow_signed_checkpoint(*outcome.complete);
+    return outcome.what;
+  }
+  //-----------------------------------------------------------------------------------------------
+  checkpoint_state core::follow_signed_checkpoint(const signed_checkpoint& checkpoint)
+  {
+    TRY_ENTRY();
+    CRITICAL_REGION_LOCAL(m_incoming_tx_lock);
+
+    // the chain may have to switch, so this needs what handle_single_incoming_block needs
+    m_blockchain_storage.prepare_handle_incoming_block_no_preprocess(0);
+    const auto auto_cleanup = epee::misc_utils::create_scope_leave_handler([this](){
+      this->m_blockchain_storage.cleanup_handle_incoming_blocks();
+    });
+
+    const crypto::hash top = get_tail_id();
+    const checkpoint_state state = m_blockchain_storage.follow_signed_checkpoint(checkpoint);
+    if (get_tail_id() != top)
+      update_miner_block_template();
+    return state;
+    CATCH_ENTRY_L0("core::follow_signed_checkpoint()", checkpoint_state::pending);
+  }
+  //-----------------------------------------------------------------------------------------------
+  uint64_t core::get_last_checkpoint(blobdata* record) const
+  {
+    return m_blockchain_storage.get_signed_checkpoints().get_last(record);
+  }
+  //-----------------------------------------------------------------------------------------------
+  uint64_t core::get_final_checkpoint_height() const
+  {
+    return m_blockchain_storage.get_final_checkpoint_height();
   }
   //-----------------------------------------------------------------------------------------------
   // Used by the RPC server to check the size of an incoming

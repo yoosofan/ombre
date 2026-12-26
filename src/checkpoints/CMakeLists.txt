@@ -37,7 +37,8 @@ if(APPLE)
 endif()
 
 set(checkpoints_sources
-  checkpoints.cpp)
+  checkpoints.cpp
+  signed_checkpoints.cpp)
 
 set(checkpoints_headers)
 
